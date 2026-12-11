@@ -1,7 +1,7 @@
 # AcademicBuddy
 
 AcademicBuddy is a small, server-rendered-static web app with a Node.js HTTP
-server, SQLite user/session storage, bcrypt password hashing, and email-based
+server, SQLite or PostgreSQL user/session storage, bcrypt password hashing, and email-based
 account verification and password reset.
 
 ## Requirements
@@ -53,6 +53,40 @@ SQLite is created automatically at `DATABASE_PATH` (default:
 `./data/academicbuddy.sqlite`). Keep the database and `.env` private and back
 up the database using your normal deployment process.
 
+## Host on Vercel with Neon
+
+The app uses PostgreSQL when `DATABASE_URL` is set and SQLite otherwise. Vercel
+must have `DATABASE_URL` configured: its local filesystem cannot persist
+SQLite accounts. Connect a Neon database to the Vercel project to supply
+`DATABASE_URL`. The app creates its own `academicbuddy` PostgreSQL schema;
+`DATABASE_SCHEMA` can override that name with a lowercase SQL identifier.
+The connection requires verified TLS.
+
+Set `BASE_URL` in the production environment to the site's exact HTTPS
+origin, without a trailing slash. Preview deployments use Vercel's deployment
+URL when `BASE_URL` is unset. Configure `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, and `EMAIL_FROM` in Vercel before
+testing signup or password reset. Without SMTP, signup is disabled rather than
+pretending to send verification emails. Enter secrets only in the provider's
+environment settings; never commit them or paste them into chat.
+
+Connect the repository to Vercel and deploy after configuring the variables.
+Local SQLite accounts and data are **not** automatically copied to Neon.
+Test signup, email verification, login, logout, and persistence with a test
+account before inviting users. Chat Buddy and social login require their own
+provider configuration. Check provider limits and pricing before enabling
+external services.
+
+To run the optional PostgreSQL integration test against a disposable Neon
+database, set `DATABASE_URL` securely in the environment and run:
+
+```sh
+TEST_POSTGRES=1 node --test test/postgres.test.js
+```
+
+The test creates and removes a randomly named schema. Never point it at a
+database where creating and dropping that test schema is not permitted.
+
 ## Host on Render
 
 The included `render.yaml` configures one Node web service and a persistent
@@ -102,7 +136,7 @@ unlinked provider identities are connected only after the student confirms
 the email AcademicBuddy sends. The confirmation link also signs the student
 in. Previously confirmed, linked provider identities can sign in directly.
 OAuth identities, short-lived state, and account records are stored in the
-same SQLite database as other account data; provider secrets stay in `.env`.
+same database as other account data; provider secrets stay in environment variables.
 
 AcademicBuddy includes separate landing, signup, login, and student-home
 screens. Students can select one of nine original illustrated profile pictures
@@ -161,7 +195,7 @@ student workspace includes:
 - An Our Mission page describing the platform's learning-first approach.
 
 Profile pictures, tasks, and assessment scores are stored in the account's
-SQLite database. Source-search terms are sent to Crossref and Wikimedia Commons
+database. Source-search terms are sent to Crossref and Wikimedia Commons
 for scholarly records and topic-related images. Chat messages are not searched
 for sources; they are sent only to the configured AI provider. Review the
 provider's data and privacy terms before enabling Chat Buddy for students.

@@ -1,0 +1,9 @@
+{
+  "framework": "node",
+  "functions": {
+    "server.js": {
+      "includeFiles": "{index.html,style.css,script.js,avatars/**,source-art/**}",
+      "excludeFiles": "{.env,.env.*,data/**,*.sqlite,*.sqlite-*}"
+    }
+  }
+}

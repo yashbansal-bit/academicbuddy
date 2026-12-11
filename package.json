@@ -12,7 +12,8 @@
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",
-    "nodemailer": "^10.5.0"
+    "nodemailer": "^10.5.0",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "smtp-server": "^3.15.0"

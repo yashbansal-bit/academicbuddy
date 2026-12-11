@@ -1,15 +1,18 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomInt, createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
+import { connectPostgres, wrapSqlite } from "./database.js";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
 function loadEnvFile() {
+  if (process.env.VERCEL) return;
   const file = path.join(root, ".env");
   if (!fs.existsSync(file)) return;
   for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
@@ -26,10 +29,17 @@ function loadEnvFile() {
 loadEnvFile();
 
 const port = Number(process.env.PORT || 3000);
+let db;
+if (process.env.DATABASE_URL) {
+  db = await connectPostgres(process.env.DATABASE_URL, process.env.DATABASE_SCHEMA);
+} else {
+if (process.env.VERCEL) {
+  throw new Error("DATABASE_URL must be configured on Vercel; local SQLite is not persistent there.");
+}
 const databasePath = path.resolve(root, process.env.DATABASE_PATH || "./data/academicbuddy.sqlite");
 fs.mkdirSync(path.dirname(databasePath), { recursive: true });
 
-const db = new DatabaseSync(databasePath);
+db = new DatabaseSync(databasePath);
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
@@ -159,6 +169,8 @@ if (!verificationColumns.includes("provider")) {
 if (!verificationColumns.includes("provider_user_id")) {
   db.exec("ALTER TABLE verification_tokens ADD COLUMN provider_user_id TEXT");
 }
+db = wrapSqlite(db);
+}
 
 const smtpPort = Number(process.env.SMTP_PORT);
 const mailReady = Boolean(
@@ -219,7 +231,8 @@ if (aiApiUrl.protocol !== "https:" &&
     !(aiApiUrl.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(aiApiUrl.hostname))) {
   throw new Error("AI_API_URL must use HTTPS (HTTP is allowed for localhost development).");
 }
-const baseUrl = (process.env.BASE_URL || `http://localhost:${port}`).replace(/\/$/, "");
+const baseUrl = (process.env.BASE_URL ||
+  (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : `http://localhost:${port}`)).replace(/\/$/, "");
 const isProduction = process.env.NODE_ENV === "production";
 function oauthEndpoint(envKey, fallback) {
   const endpoint = new URL(process.env[envKey] || fallback);
@@ -260,18 +273,6 @@ if (!["http:", "https:"].includes(new URL(baseUrl).protocol) ||
 
 function hashToken(token) {
   return createHash("sha256").update(token).digest("hex");
-}
-
-function withTransaction(operation) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const result = operation();
-    db.exec("COMMIT");
-    return result;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
 }
 
 function newToken() {
@@ -324,12 +325,24 @@ function clearOAuthCookie(res, provider) {
 }
 
 function clientIp(req) {
+  if (process.env.VERCEL) {
+    const forwarded = req.headers["x-vercel-forwarded-for"];
+    if (typeof forwarded === "string" && isIP(forwarded)) return forwarded;
+    return "unknown";
+  }
   return req.socket.remoteAddress || "unknown";
 }
 
-function rateLimited(req, key, max, windowMs) {
+async function rateLimited(req, key, max, windowMs) {
   const now = Date.now();
   const bucketKey = `${key}:${clientIp(req)}`;
+  if (db.consumeRateLimit) {
+    const limited = await db.consumeRateLimit(hashToken(bucketKey), max, windowMs);
+    if (randomInt(100) === 0) {
+      await db.prepare("DELETE FROM rate_limits WHERE expires_at <= ?").run(now);
+    }
+    return limited;
+  }
   const attempts = (limits.get(bucketKey) || []).filter((time) => now - time < windowMs);
   if (attempts.length >= max) {
     limits.set(bucketKey, attempts);
@@ -392,17 +405,17 @@ function cookieToken(req) {
   return value ? value.slice(sessionCookie.length + 1) : null;
 }
 
-function currentUser(req) {
+async function currentUser(req) {
   const token = cookieToken(req);
   if (!token || token.length > 200) return null;
-  const session = db.prepare(`
+  const session = (await db.prepare(`
     SELECT users.id, users.full_name, users.email, users.avatar_id, users.email_verified_at, sessions.expires_at
     FROM sessions JOIN users ON users.id = sessions.user_id
     WHERE sessions.token_hash = ?
-  `).get(hashToken(token));
+  `).get(hashToken(token)));
   if (!session) return null;
   if (session.expires_at <= Date.now() || !session.email_verified_at) {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+    (await db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token)));
     return null;
   }
   return { id: session.id, name: session.full_name, email: session.email, avatarId: session.avatar_id };
@@ -680,11 +693,11 @@ function shuffledPhotos(photos) {
   return shuffled;
 }
 
-function issueSession(userId, remember) {
+async function issueSession(userId, remember) {
   const token = newToken();
   const duration = remember ? 30 * 24 * 60 * 60 * 1000 : 8 * 60 * 60 * 1000;
-  db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-    .run(hashToken(token), userId, Date.now() + duration);
+  (await db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+    .run(hashToken(token), userId, Date.now() + duration));
   return { token, maxAge: remember ? duration / 1000 : null };
 }
 
@@ -721,13 +734,13 @@ async function fetchOAuthJson(url, options) {
 async function sendOAuthVerification(user, provider, providerUserId) {
   const token = newToken();
   const tokenHash = hashToken(token);
-  withTransaction(() => {
-    db.prepare("DELETE FROM verification_tokens WHERE user_id = ?").run(user.id);
-    db.prepare(`
+  await db.transaction(async () => {
+    (await db.prepare("DELETE FROM verification_tokens WHERE user_id = ?").run(user.id));
+    (await db.prepare(`
       INSERT INTO verification_tokens
         (token_hash, user_id, expires_at, login_on_verify, provider, provider_user_id)
       VALUES (?, ?, ?, 1, ?, ?)
-    `).run(tokenHash, user.id, Date.now() + 24 * 60 * 60 * 1000, provider, providerUserId);
+    `).run(tokenHash, user.id, Date.now() + 24 * 60 * 60 * 1000, provider, providerUserId));
   });
   try {
     await sendEmail({
@@ -736,27 +749,27 @@ async function sendOAuthVerification(user, provider, providerUserId) {
       text: `Hi ${user.full_name},\n\nConfirm your email and finish signing in to AcademicBuddy within 24 hours:\n${baseUrl}/login?verify=${token}\n\nIf you did not try to sign in, you can ignore this email.`,
     });
   } catch (error) {
-    db.prepare("DELETE FROM verification_tokens WHERE token_hash = ?").run(tokenHash);
+    (await db.prepare("DELETE FROM verification_tokens WHERE token_hash = ?").run(tokenHash));
     console.error("Social sign-in confirmation email failed:", error.message);
     throw new Error("We could not send the confirmation email. Please check the email configuration and try again.");
   }
 }
 
 async function findOrCreateOAuthUser(fullName, email) {
-  let user = db.prepare("SELECT id, full_name, email, email_verified_at FROM users WHERE email = ?").get(email);
+  let user = (await db.prepare("SELECT id, full_name, email, email_verified_at FROM users WHERE email = ?").get(email));
   if (user) return user;
   const passwordHash = await bcrypt.hash(newToken(), 12);
   try {
-    const result = db.prepare(`
+    const result = (await db.prepare(`
       INSERT INTO users (full_name, email, password_hash, avatar_id, created_at)
       VALUES (?, ?, ?, 'avatar-1', ?)
-    `).run(fullName, email, passwordHash, new Date().toISOString());
-    user = db.prepare("SELECT id, full_name, email, email_verified_at FROM users WHERE id = ?")
-      .get(Number(result.lastInsertRowid));
+    `).run(fullName, email, passwordHash, new Date().toISOString()));
+    user = (await db.prepare("SELECT id, full_name, email, email_verified_at FROM users WHERE id = ?")
+      .get(Number(result.lastInsertRowid)));
     return user;
   } catch (error) {
-    if (!String(error.message).includes("UNIQUE")) throw error;
-    user = db.prepare("SELECT id, full_name, email, email_verified_at FROM users WHERE email = ?").get(email);
+    if (error.code !== "23505" && !String(error.message).includes("UNIQUE")) throw error;
+    user = (await db.prepare("SELECT id, full_name, email, email_verified_at FROM users WHERE email = ?").get(email));
     if (!user) throw error;
     return user;
   }
@@ -779,16 +792,16 @@ async function startOAuth(req, res, provider) {
     res.end(`<!doctype html><title>Social sign-in unavailable</title><p>${provider === "x" ? "X" : "Google"} sign-in is not configured yet. Add provider credentials and email delivery settings to enable it.</p><p><a href="/login">Return to AcademicBuddy</a></p>`);
     return;
   }
-  if (rateLimited(req, `oauth-${provider}`, 10, 15 * 60 * 1000)) {
+  if (await rateLimited(req, `oauth-${provider}`, 10, 15 * 60 * 1000)) {
     return redirect(res, oauthErrorRedirect("provider"));
   }
   const state = newToken();
   const verifier = newToken();
   const challenge = createHash("sha256").update(verifier).digest("base64url");
-  db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(Date.now());
-  db.prepare("DELETE FROM oauth_pending WHERE expires_at <= ?").run(Date.now());
-  db.prepare("INSERT INTO oauth_states (state_hash, provider, code_verifier, expires_at) VALUES (?, ?, ?, ?)")
-    .run(hashToken(state), provider, verifier, Date.now() + 10 * 60 * 1000);
+  (await db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(Date.now()));
+  (await db.prepare("DELETE FROM oauth_pending WHERE expires_at <= ?").run(Date.now()));
+  (await db.prepare("INSERT INTO oauth_states (state_hash, provider, code_verifier, expires_at) VALUES (?, ?, ?, ?)")
+    .run(hashToken(state), provider, verifier, Date.now() + 10 * 60 * 1000));
   setOAuthCookie(res, provider, state);
 
   const authorizationUrl = new URL(config.authorizationUrl);
@@ -808,17 +821,18 @@ async function startOAuth(req, res, provider) {
 
 async function finishOAuth(req, res, url, provider) {
   const state = url.searchParams.get("state") || "";
-  const oauthState = db.prepare(`
+  const oauthState = (await db.prepare(`
     SELECT state_hash, code_verifier FROM oauth_states
     WHERE state_hash = ? AND provider = ? AND expires_at > ?
-  `).get(hashToken(state), provider, Date.now());
+  `).get(hashToken(state), provider, Date.now()));
   const cookieState = requestCookie(req, oauthCookieName(provider));
   clearOAuthCookie(res, provider);
   if (!state || state.length > 200 || !oauthState || cookieState !== state) {
-    if (oauthState) db.prepare("DELETE FROM oauth_states WHERE state_hash = ?").run(oauthState.state_hash);
+    if (oauthState) (await db.prepare("DELETE FROM oauth_states WHERE state_hash = ?").run(oauthState.state_hash));
     return redirect(res, oauthErrorRedirect("invalid"));
   }
-  db.prepare("DELETE FROM oauth_states WHERE state_hash = ?").run(oauthState.state_hash);
+  const consumedState = await db.prepare("DELETE FROM oauth_states WHERE state_hash = ?").run(oauthState.state_hash);
+  if (!consumedState.changes) return redirect(res, oauthErrorRedirect("invalid"));
   if (url.searchParams.has("error")) return redirect(res, oauthErrorRedirect("cancelled"));
   const code = url.searchParams.get("code") || "";
   if (!code || code.length > 2000) return redirect(res, oauthErrorRedirect("invalid"));
@@ -858,17 +872,17 @@ async function finishOAuth(req, res, url, provider) {
           !validEmail(email)) {
         return redirect(res, oauthErrorRedirect("email"));
       }
-      const linked = db.prepare(`
+      const linked = (await db.prepare(`
         SELECT users.id, users.full_name, users.email, users.email_verified_at
         FROM oauth_accounts JOIN users ON users.id = oauth_accounts.user_id
         WHERE oauth_accounts.provider = 'google' AND oauth_accounts.provider_user_id = ?
-      `).get(profile.sub);
+      `).get(profile.sub));
       if (linked) {
         if (!linked.email_verified_at) {
           await sendOAuthVerification(linked, "google", profile.sub);
           return redirect(res, "/login?oauth=confirmation-sent");
         }
-        const session = issueSession(linked.id, false);
+        const session = (await issueSession(linked.id, false));
         setCookie(res, session.token, session.maxAge);
         return redirect(res, "/dashboard");
       }
@@ -888,23 +902,23 @@ async function finishOAuth(req, res, url, provider) {
     if (!providerUserId || !fullName || providerUserId.length > 200) {
       throw new Error("The sign-in provider returned an invalid profile.");
     }
-    const linked = db.prepare(`
+    const linked = (await db.prepare(`
       SELECT users.id, users.full_name, users.email, users.email_verified_at
       FROM oauth_accounts JOIN users ON users.id = oauth_accounts.user_id
       WHERE oauth_accounts.provider = 'x' AND oauth_accounts.provider_user_id = ?
-    `).get(providerUserId);
+    `).get(providerUserId));
     if (linked) {
       if (!linked.email_verified_at) {
         await sendOAuthVerification(linked, "x", providerUserId);
         return redirect(res, "/login?oauth=confirmation-sent");
       }
-      const session = issueSession(linked.id, false);
+      const session = (await issueSession(linked.id, false));
       setCookie(res, session.token, session.maxAge);
       return redirect(res, "/dashboard");
     }
     const pendingToken = newToken();
-    db.prepare("INSERT INTO oauth_pending (token_hash, provider_user_id, full_name, expires_at) VALUES (?, ?, ?, ?)")
-      .run(hashToken(pendingToken), providerUserId, fullName, Date.now() + 10 * 60 * 1000);
+    (await db.prepare("INSERT INTO oauth_pending (token_hash, provider_user_id, full_name, expires_at) VALUES (?, ?, ?, ?)")
+      .run(hashToken(pendingToken), providerUserId, fullName, Date.now() + 10 * 60 * 1000));
     return redirect(res, `/login?oauth_pending=${encodeURIComponent(pendingToken)}`);
   } catch (error) {
     console.error("OAuth sign-in failed:", error.message);
@@ -924,19 +938,19 @@ async function handleApi(req, res, url) {
     });
   }
   if (route === "GET /api/me") {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     return user ? sendJson(res, 200, { user }) : sendJson(res, 401, { error: "Please log in to continue." });
   }
 
   if (url.pathname === "/api/tasks") {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
     if (req.method === "GET") {
-      const tasks = db.prepare(`
+      const tasks = (await db.prepare(`
         SELECT id, title, subject, due_date AS dueDate, completed, criteria
         FROM tasks WHERE user_id = ?
         ORDER BY completed ASC, due_date IS NULL ASC, due_date ASC, id DESC
-      `).all(user.id).map((task) => ({ ...task, completed: Boolean(task.completed), criteria: task.criteria ? task.criteria.split(",") : [] }));
+      `).all(user.id)).map((task) => ({ ...task, completed: Boolean(task.completed), criteria: task.criteria ? task.criteria.split(",") : [] }));
       return sendJson(res, 200, { tasks });
     }
     if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, POST" });
@@ -959,10 +973,10 @@ async function handleApi(req, res, url) {
         (dueDate !== null && !isCalendarDate(dueDate))) {
       return sendJson(res, 400, { error: "Enter a task title up to 120 characters, a subject up to 80 characters, and a valid due date." });
     }
-    const result = db.prepare(`
+    const result = (await db.prepare(`
       INSERT INTO tasks (user_id, title, subject, due_date, criteria, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(user.id, title, subject, dueDate, criteria.join(","), new Date().toISOString());
+    `).run(user.id, title, subject, dueDate, criteria.join(","), new Date().toISOString()));
     return sendJson(res, 201, {
       task: {
         id: Number(result.lastInsertRowid),
@@ -976,10 +990,10 @@ async function handleApi(req, res, url) {
   }
 
   if (url.pathname === "/api/grade-subjects") {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
     if (req.method === "GET") {
-      const subjects = db.prepare("SELECT subject, max_score AS maxScore FROM grade_subjects WHERE user_id = ? ORDER BY subject COLLATE NOCASE").all(user.id);
+      const subjects = (await db.prepare("SELECT subject, max_score AS maxScore FROM grade_subjects WHERE user_id = ? ORDER BY subject COLLATE NOCASE").all(user.id));
       return sendJson(res, 200, { subjects });
     }
     if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, POST" });
@@ -995,22 +1009,22 @@ async function handleApi(req, res, url) {
     if (!subject || subject.length > 60 || !Number.isInteger(maxScore) || maxScore < 1 || maxScore > 10000) {
       return sendJson(res, 400, { error: "Enter a subject and a whole-number maximum from 1 to 10000." });
     }
-    db.prepare(`
+    (await db.prepare(`
       INSERT INTO grade_subjects (user_id, subject, max_score) VALUES (?, ?, ?)
       ON CONFLICT(user_id, subject) DO UPDATE SET max_score = excluded.max_score
-    `).run(user.id, subject, maxScore);
-    const saved = db.prepare("SELECT subject, max_score AS maxScore FROM grade_subjects WHERE user_id = ? AND subject = ?").get(user.id, subject);
+    `).run(user.id, subject, maxScore));
+    const saved = (await db.prepare("SELECT subject, max_score AS maxScore FROM grade_subjects WHERE user_id = ? AND subject = ?").get(user.id, subject));
     return sendJson(res, 200, { subject: saved });
   }
 
   if (url.pathname === "/api/grades") {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
     if (req.method === "GET") {
-      const grades = db.prepare(`
+      const grades = (await db.prepare(`
         SELECT id, subject, assessment, score, max_score AS maxScore, criterion, task_id AS taskId
         FROM grades WHERE user_id = ? ORDER BY created_at DESC, id DESC
-      `).all(user.id);
+      `).all(user.id));
       return sendJson(res, 200, { grades });
     }
     if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, POST" });
@@ -1054,7 +1068,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { error: "Enter a subject, assessment, and a whole-number score from 0 up to the selected maximum (1–10000)." });
     }
     if (taskId !== null) {
-      const task = db.prepare("SELECT subject, criteria FROM tasks WHERE id = ? AND user_id = ?").get(taskId, user.id);
+      const task = (await db.prepare("SELECT subject, criteria FROM tasks WHERE id = ? AND user_id = ?").get(taskId, user.id));
       if (!task || task.subject.trim().toLowerCase() !== subject.toLowerCase()) {
         return sendJson(res, 400, { error: "Choose one of your tasks for this subject." });
       }
@@ -1064,25 +1078,20 @@ async function handleApi(req, res, url) {
     }
     const createdAt = new Date().toISOString();
     let result;
-    db.exec("BEGIN");
-    try {
+    await db.transaction(async () => {
       if (createCalendarTask) {
-        const task = db.prepare(`
+        const task = (await db.prepare(`
           INSERT INTO tasks (user_id, title, subject, due_date, criteria, created_at)
           VALUES (?, ?, ?, ?, ?, ?)
-        `).run(user.id, assessment, subject, dueDate, criterion, createdAt);
+        `).run(user.id, assessment, subject, dueDate, criterion, createdAt));
         taskId = Number(task.lastInsertRowid);
       }
-      result = db.prepare(`
+      result = (await db.prepare(`
         INSERT INTO grades (user_id, subject, assessment, score, max_score, criterion, task_id, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(user.id, subject, assessment, score, maxScore, criterion, taskId, createdAt);
-      db.prepare("INSERT OR IGNORE INTO grade_subjects (user_id, subject, max_score) VALUES (?, ?, ?)").run(user.id, subject, maxScore);
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
+      `).run(user.id, subject, assessment, score, maxScore, criterion, taskId, createdAt));
+      (await db.prepare("INSERT OR IGNORE INTO grade_subjects (user_id, subject, max_score) VALUES (?, ?, ?)").run(user.id, subject, maxScore));
+    });
     return sendJson(res, 201, {
       grade: { id: Number(result.lastInsertRowid), subject, assessment, score, maxScore, criterion, taskId },
     });
@@ -1090,19 +1099,19 @@ async function handleApi(req, res, url) {
 
   const gradeRoute = url.pathname.match(/^\/api\/grades\/(\d+)$/);
   if (gradeRoute) {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
     if (req.method !== "DELETE") {
       return sendJson(res, 405, { error: "Method not allowed." }, { Allow: "DELETE" });
     }
     if (!checkOrigin(req)) return sendJson(res, 403, { error: "Request origin was not accepted." });
-    const result = db.prepare("DELETE FROM grades WHERE id = ? AND user_id = ?").run(Number(gradeRoute[1]), user.id);
+    const result = (await db.prepare("DELETE FROM grades WHERE id = ? AND user_id = ?").run(Number(gradeRoute[1]), user.id));
     return result.changes ? sendJson(res, 200, { deleted: true }) : sendJson(res, 404, { error: "Grade not found." });
   }
 
   const taskRoute = url.pathname.match(/^\/api\/tasks\/(\d+)$/);
   if (taskRoute) {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
     if (!["PATCH", "DELETE"].includes(req.method)) {
       return sendJson(res, 405, { error: "Method not allowed." }, { Allow: "PATCH, DELETE" });
@@ -1110,7 +1119,7 @@ async function handleApi(req, res, url) {
     if (!checkOrigin(req)) return sendJson(res, 403, { error: "Request origin was not accepted." });
     const taskId = Number(taskRoute[1]);
     if (req.method === "DELETE") {
-      const result = db.prepare("DELETE FROM tasks WHERE id = ? AND user_id = ?").run(taskId, user.id);
+      const result = (await db.prepare("DELETE FROM tasks WHERE id = ? AND user_id = ?").run(taskId, user.id));
       return result.changes ? sendJson(res, 200, { deleted: true }) : sendJson(res, 404, { error: "Task not found." });
     }
     let body;
@@ -1124,10 +1133,10 @@ async function handleApi(req, res, url) {
         Object.keys(body).length === 0 || Object.keys(body).some((field) => !allowedFields.has(field))) {
       return sendJson(res, 400, { error: "Update the task title, subject, due date, or completion status." });
     }
-    const task = db.prepare(`
+    const task = (await db.prepare(`
       SELECT id, title, subject, due_date AS dueDate, completed, criteria
       FROM tasks WHERE id = ? AND user_id = ?
-    `).get(taskId, user.id);
+    `).get(taskId, user.id));
     if (!task) return sendJson(res, 404, { error: "Task not found." });
 
     const title = Object.hasOwn(body, "title")
@@ -1150,10 +1159,10 @@ async function handleApi(req, res, url) {
         (Object.hasOwn(body, "completed") && typeof body.completed !== "boolean")) {
       return sendJson(res, 400, { error: "Enter a task title up to 120 characters, a subject up to 80 characters, and a valid due date." });
     }
-    db.prepare(`
+    (await db.prepare(`
       UPDATE tasks SET title = ?, subject = ?, due_date = ?, completed = ?, criteria = ?
       WHERE id = ? AND user_id = ?
-    `).run(title, subject, dueDate, Number(completed), criteria.join(","), taskId, user.id);
+    `).run(title, subject, dueDate, Number(completed), criteria.join(","), taskId, user.id));
     return sendJson(res, 200, {
       completed,
       task: { id: taskId, title, subject, dueDate, completed, criteria },
@@ -1161,9 +1170,9 @@ async function handleApi(req, res, url) {
   }
 
   if (url.pathname === "/api/sources/recent" && req.method === "GET") {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
-    if (rateLimited(req, "source-recent", 60, 15 * 60 * 1000)) {
+    if (await rateLimited(req, "source-recent", 60, 15 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many recent-source requests. Please try again later." });
     }
     const today = new Date();
@@ -1192,9 +1201,9 @@ async function handleApi(req, res, url) {
   }
 
   if (url.pathname === "/api/sources" && req.method === "GET") {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
-    if (rateLimited(req, "source-search", 60, 15 * 60 * 1000)) {
+    if (await rateLimited(req, "source-search", 60, 15 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many searches. Please try again later." });
     }
     const doi = url.searchParams.get("doi")?.trim() || "";
@@ -1251,9 +1260,9 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/chat") {
-    const user = currentUser(req);
+    const user = (await currentUser(req));
     if (!user) return sendJson(res, 401, { error: "Please log in to continue." });
-    if (rateLimited(req, "chat", 30, 15 * 60 * 1000)) {
+    if (await rateLimited(req, "chat", 30, 15 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many messages. Please take a break and try again later." });
     }
     if (!checkOrigin(req)) return sendJson(res, 403, { error: "Request origin was not accepted." });
@@ -1338,7 +1347,7 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/auth/oauth/complete") {
-    if (rateLimited(req, "oauth-email", 5, 15 * 60 * 1000)) {
+    if (await rateLimited(req, "oauth-email", 5, 15 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many attempts. Please try again later." });
     }
     const token = typeof body.token === "string" ? body.token : "";
@@ -1346,12 +1355,12 @@ async function handleApi(req, res, url) {
     if (token.length > 200 || !validEmail(email)) {
       return sendJson(res, 400, { error: "Enter a valid email address to continue." });
     }
-    const pending = db.prepare("SELECT provider_user_id, full_name FROM oauth_pending WHERE token_hash = ? AND expires_at > ?")
-      .get(hashToken(token), Date.now());
+    const pending = (await db.prepare("SELECT provider_user_id, full_name FROM oauth_pending WHERE token_hash = ? AND expires_at > ?")
+      .get(hashToken(token), Date.now()));
     if (!pending) return sendJson(res, 400, { error: "This sign-in has expired. Please start again." });
     try {
       await completeOAuthEmail("x", pending.provider_user_id, pending.full_name, email);
-      db.prepare("DELETE FROM oauth_pending WHERE token_hash = ?").run(hashToken(token));
+      (await db.prepare("DELETE FROM oauth_pending WHERE token_hash = ?").run(hashToken(token)));
       return sendJson(res, 200, { message: "Check your email to confirm your X sign-in." });
     } catch (error) {
       console.error("Could not complete X sign-in:", error.message);
@@ -1360,7 +1369,7 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/auth/signup") {
-    if (rateLimited(req, "signup", 20, 60 * 60 * 1000)) {
+    if (await rateLimited(req, "signup", 20, 60 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many signup attempts. Please try again later." });
     }
     if (!mailReady) {
@@ -1377,18 +1386,18 @@ async function handleApi(req, res, url) {
     let userId;
     const passwordHash = await bcrypt.hash(body.password, 12);
     try {
-      userId = withTransaction(() => {
-        const result = db.prepare(`
+      userId = await db.transaction(async () => {
+        const result = (await db.prepare(`
           INSERT INTO users (full_name, email, password_hash, avatar_id, created_at)
           VALUES (?, ?, ?, ?, ?)
-        `).run(fullName, email, passwordHash, avatarId, new Date().toISOString());
+        `).run(fullName, email, passwordHash, avatarId, new Date().toISOString()));
         const createdUserId = Number(result.lastInsertRowid);
-        db.prepare("INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-          .run(hashToken(confirmationToken), createdUserId, Date.now() + 24 * 60 * 60 * 1000);
+        (await db.prepare("INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+          .run(hashToken(confirmationToken), createdUserId, Date.now() + 24 * 60 * 60 * 1000));
         return createdUserId;
       });
     } catch (error) {
-      if (String(error.message).includes("UNIQUE")) {
+      if (error.code === "23505" || String(error.message).includes("UNIQUE")) {
         return sendJson(res, 409, { error: "An account with that email already exists." });
       }
       console.error("Could not create account:", error);
@@ -1401,7 +1410,7 @@ async function handleApi(req, res, url) {
         text: `Hi ${fullName},\n\nVerify your email within 24 hours:\n${baseUrl}/login?verify=${confirmationToken}\n\nIf you did not create an account, you can ignore this email.`,
       });
     } catch (error) {
-      db.prepare("DELETE FROM users WHERE id = ? AND email_verified_at IS NULL").run(userId);
+      (await db.prepare("DELETE FROM users WHERE id = ? AND email_verified_at IS NULL").run(userId));
       console.error("Verification email delivery failed:", error.message);
       return sendJson(res, 503, { error: "We could not send the verification email. Check the email configuration and try again." });
     }
@@ -1409,12 +1418,12 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/auth/login") {
-    if (rateLimited(req, "login", 10, 15 * 60 * 1000)) {
+    if (await rateLimited(req, "login", 10, 15 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many login attempts. Please try again later." });
     }
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const user = validEmail(email)
-      ? db.prepare("SELECT id, full_name, email, avatar_id, password_hash, email_verified_at FROM users WHERE email = ?").get(email)
+      ? (await db.prepare("SELECT id, full_name, email, avatar_id, password_hash, email_verified_at FROM users WHERE email = ?").get(email))
       : null;
     const passwordMatches = await bcrypt.compare(
       typeof body.password === "string" && Buffer.byteLength(body.password, "utf8") <= 72 ? body.password : "invalid-password",
@@ -1422,14 +1431,14 @@ async function handleApi(req, res, url) {
     ).catch(() => false);
     if (!user || !passwordMatches) return sendJson(res, 401, { error: "Email or password is incorrect." });
     if (!user.email_verified_at) return sendJson(res, 403, { error: "Please verify your email before logging in." });
-    const session = issueSession(user.id, body.remember === true);
+    const session = (await issueSession(user.id, body.remember === true));
     setCookie(res, session.token, session.maxAge);
     return sendJson(res, 200, { user: { name: user.full_name, email: user.email, avatarId: user.avatar_id } });
   }
 
   if (route === "POST /api/auth/logout") {
     const token = cookieToken(req);
-    if (token) db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+    if (token) (await db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token)));
     clearCookie(res);
     return sendJson(res, 200, { message: "You have been logged out." });
   }
@@ -1437,31 +1446,35 @@ async function handleApi(req, res, url) {
   if (route === "POST /api/auth/verify") {
     const token = typeof body.token === "string" ? body.token : "";
     if (token.length > 200) return sendJson(res, 400, { error: "This verification link is invalid or has expired." });
-    const pending = db.prepare(`
+    const pending = (await db.prepare(`
       SELECT users.id, users.full_name, users.email, verification_tokens.token_hash,
         verification_tokens.login_on_verify, verification_tokens.provider, verification_tokens.provider_user_id
       FROM verification_tokens JOIN users ON users.id = verification_tokens.user_id
       WHERE verification_tokens.token_hash = ? AND verification_tokens.expires_at > ?
-    `).get(hashToken(token), Date.now());
+    `).get(hashToken(token), Date.now()));
     if (!pending) return sendJson(res, 400, { error: "This verification link is invalid or has expired." });
     try {
-      withTransaction(() => {
+      await db.transaction(async () => {
+        const consumed = await db.prepare(
+          "DELETE FROM verification_tokens WHERE token_hash = ? AND expires_at > ?"
+        ).run(hashToken(token), Date.now());
+        if (!consumed.changes) throw new Error("Verification token has already been used.");
         if (pending.provider && pending.provider_user_id) {
-          db.prepare(`
+          (await db.prepare(`
             INSERT INTO oauth_accounts (provider, provider_user_id, user_id, created_at)
             VALUES (?, ?, ?, ?)
-          `).run(pending.provider, pending.provider_user_id, pending.id, new Date().toISOString());
+          `).run(pending.provider, pending.provider_user_id, pending.id, new Date().toISOString()));
         }
-        db.prepare("UPDATE users SET email_verified_at = ? WHERE id = ?")
-          .run(new Date().toISOString(), pending.id);
-        db.prepare("DELETE FROM verification_tokens WHERE user_id = ?").run(pending.id);
+        (await db.prepare("UPDATE users SET email_verified_at = ? WHERE id = ?")
+          .run(new Date().toISOString(), pending.id));
+        (await db.prepare("DELETE FROM verification_tokens WHERE user_id = ?").run(pending.id));
       });
     } catch (error) {
       console.error("Could not verify account or link OAuth identity:", error.message);
       return sendJson(res, 400, { error: "This verification link is invalid or the sign-in is already connected to another account." });
     }
     if (pending.login_on_verify) {
-      const session = issueSession(pending.id, false);
+      const session = (await issueSession(pending.id, false));
       setCookie(res, session.token, session.maxAge);
     }
     let welcomeEmailSent = false;
@@ -1485,27 +1498,27 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/auth/resend-verification") {
-    if (rateLimited(req, "resend-verification", 5, 60 * 60 * 1000)) {
+    if (await rateLimited(req, "resend-verification", 5, 60 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many requests. Please try again later." });
     }
     if (!mailReady) return sendJson(res, 503, { error: "Email delivery is not configured. Verification email is unavailable." });
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!validEmail(email)) return sendJson(res, 400, { error: "Enter a valid email address." });
-    const user = db.prepare("SELECT id, full_name, email FROM users WHERE email = ? AND email_verified_at IS NULL").get(email);
+    const user = (await db.prepare("SELECT id, full_name, email FROM users WHERE email = ? AND email_verified_at IS NULL").get(email));
     if (user) {
       const token = newToken();
       const tokenHash = hashToken(token);
-      db.prepare("INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-        .run(tokenHash, user.id, Date.now() + 24 * 60 * 60 * 1000);
+      (await db.prepare("INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+        .run(tokenHash, user.id, Date.now() + 24 * 60 * 60 * 1000));
       try {
         await sendEmail({
           to: email,
           subject: "Verify your AcademicBuddy email",
           text: `Hi ${user.full_name},\n\nVerify your email within 24 hours:\n${baseUrl}/login?verify=${token}\n\nIf you did not create an account, you can ignore this email.`,
         });
-        db.prepare("DELETE FROM verification_tokens WHERE user_id = ? AND token_hash != ?").run(user.id, tokenHash);
+        (await db.prepare("DELETE FROM verification_tokens WHERE user_id = ? AND token_hash != ?").run(user.id, tokenHash));
       } catch (error) {
-        db.prepare("DELETE FROM verification_tokens WHERE token_hash = ?").run(tokenHash);
+        (await db.prepare("DELETE FROM verification_tokens WHERE token_hash = ?").run(tokenHash));
         console.error("Verification email delivery failed:", error.message);
         return sendJson(res, 503, { error: "We could not send the verification email. Check the email configuration and try again." });
       }
@@ -1514,19 +1527,19 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/auth/forgot-password") {
-    if (rateLimited(req, "forgot-password", 5, 60 * 60 * 1000)) {
+    if (await rateLimited(req, "forgot-password", 5, 60 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many requests. Please try again later." });
     }
     if (!mailReady) return sendJson(res, 503, { error: "Password reset is unavailable until email delivery is configured." });
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!validEmail(email)) return sendJson(res, 400, { error: "Enter a valid email address." });
-    const user = db.prepare("SELECT id, full_name, email FROM users WHERE email = ? AND email_verified_at IS NOT NULL").get(email);
+    const user = (await db.prepare("SELECT id, full_name, email FROM users WHERE email = ? AND email_verified_at IS NOT NULL").get(email));
     if (user) {
       const token = newToken();
-      withTransaction(() => {
-        db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(user.id);
-        db.prepare("INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-          .run(hashToken(token), user.id, Date.now() + 60 * 60 * 1000);
+      await db.transaction(async () => {
+        (await db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(user.id));
+        (await db.prepare("INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+          .run(hashToken(token), user.id, Date.now() + 60 * 60 * 1000));
       });
       try {
         await sendEmail({
@@ -1535,7 +1548,7 @@ async function handleApi(req, res, url) {
           text: `Hi ${user.full_name},\n\nReset your password within one hour:\n${baseUrl}/login?reset=${token}\n\nIf you did not request this, you can ignore this email.`,
         });
       } catch (error) {
-        db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(user.id);
+        (await db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(user.id));
         console.error("Password reset email delivery failed:", error.message);
         return sendJson(res, 503, { error: "We could not send a password-reset email. Please try again later." });
       }
@@ -1544,7 +1557,7 @@ async function handleApi(req, res, url) {
   }
 
   if (route === "POST /api/auth/reset-password") {
-    if (rateLimited(req, "reset-password", 10, 60 * 60 * 1000)) {
+    if (await rateLimited(req, "reset-password", 10, 60 * 60 * 1000)) {
       return sendJson(res, 429, { error: "Too many password-reset attempts. Please try again later." });
     }
     const token = typeof body.token === "string" ? body.token : "";
@@ -1552,14 +1565,17 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { error: "Choose a password of 10 to 72 bytes and use a valid reset link." });
     }
     const passwordHash = await bcrypt.hash(body.password, 12);
-    const reset = db.prepare("SELECT user_id FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ?")
-      .get(hashToken(token), Date.now());
-    if (!reset) return sendJson(res, 400, { error: "This password-reset link is invalid or has expired." });
-    withTransaction(() => {
-      db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, reset.user_id);
-      db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(reset.user_id);
-      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(reset.user_id);
+    const reset = await db.transaction(async () => {
+      const reset = await db.prepare(
+        "DELETE FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ? RETURNING user_id"
+      ).get(hashToken(token), Date.now());
+      if (!reset) return null;
+      (await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, reset.user_id));
+      (await db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(reset.user_id));
+      (await db.prepare("DELETE FROM sessions WHERE user_id = ?").run(reset.user_id));
+      return reset;
     });
+    if (!reset) return sendJson(res, 400, { error: "This password-reset link is invalid or has expired." });
     return sendJson(res, 200, { message: "Password updated. You can now log in with your new password." });
   }
 
@@ -1573,7 +1589,7 @@ const mimeTypes = {
   ".svg": "image/svg+xml",
 };
 
-function serveStatic(req, res, url) {
+async function serveStatic(req, res, url) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     return sendJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, HEAD" });
   }
@@ -1590,7 +1606,7 @@ function serveStatic(req, res, url) {
     "/calendar",
   ]);
   const isProtectedPage = protectedPaths.has(url.pathname);
-  if (isProtectedPage && !currentUser(req)) {
+  if (isProtectedPage && !(await currentUser(req))) {
     res.writeHead(303, { Location: "/login", "Cache-Control": "no-store" });
     res.end();
     return;
@@ -1640,7 +1656,7 @@ const server = http.createServer(async (req, res) => {
       else await startOAuth(req, res, oauth[1]);
       return;
     }
-    serveStatic(req, res, url);
+    await serveStatic(req, res, url);
   } catch (error) {
     console.error("Request failed:", error);
     if (!res.headersSent) sendJson(res, 500, { error: "An unexpected error occurred. Please try again." });
@@ -1648,11 +1664,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(Date.now());
-db.prepare("DELETE FROM verification_tokens WHERE expires_at <= ?").run(Date.now());
-db.prepare("DELETE FROM password_reset_tokens WHERE expires_at <= ?").run(Date.now());
-db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(Date.now());
-db.prepare("DELETE FROM oauth_pending WHERE expires_at <= ?").run(Date.now());
+await db.transaction(async () => {
+  const now = Date.now();
+  await db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
+  await db.prepare("DELETE FROM verification_tokens WHERE expires_at <= ?").run(now);
+  await db.prepare("DELETE FROM password_reset_tokens WHERE expires_at <= ?").run(now);
+  await db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(now);
+  await db.prepare("DELETE FROM oauth_pending WHERE expires_at <= ?").run(now);
+});
 
 server.listen(port, () => {
   const address = server.address();
@@ -1661,8 +1680,8 @@ server.listen(port, () => {
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
-    server.close(() => {
-      db.close();
+    server.close(async () => {
+      await db.close();
       process.exit(0);
     });
   });

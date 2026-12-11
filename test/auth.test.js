@@ -52,6 +52,8 @@ async function startApp(port, databasePath, smtpPort, {
       PORT: String(port),
       BASE_URL: baseUrl,
       DATABASE_PATH: databasePath,
+      DATABASE_URL: "",
+      VERCEL: "",
       SMTP_HOST: smtpPort ? "127.0.0.1" : "",
       SMTP_PORT: smtpPort ? String(smtpPort) : "",
       SMTP_SECURE: "false",

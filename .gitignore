@@ -1,8 +1,12 @@
 .env
+.env.*
+!.env.example
+.vercel/
 node_modules/
 data/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
-.env
 .DS_Store
+.vercel
+.env*
